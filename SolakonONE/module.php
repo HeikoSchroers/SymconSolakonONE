@@ -481,25 +481,47 @@ class SolakonONE extends IPSModule
      */
     private function registerVariable(string $ident, string $name, int $typ, array $praes, int $pos): void
     {
-        $mitDarstellung = isset($praes['PRESENTATION']);
+        $icon = $praes['ICON'] ?? '';
+        $darstellung = isset($praes['PRESENTATION']) ? self::fuerTyp($praes, $typ) : '';
         switch ($typ) {
             case 0:
-                $this->RegisterVariableBoolean($ident, $name, $mitDarstellung ? $praes : '', $pos);
+                $this->RegisterVariableBoolean($ident, $name, $darstellung, $pos);
                 break;
             case 1:
-                $this->RegisterVariableInteger($ident, $name, $mitDarstellung ? $praes : '', $pos);
+                $this->RegisterVariableInteger($ident, $name, $darstellung, $pos);
                 break;
             case 2:
-                $this->RegisterVariableFloat($ident, $name, $mitDarstellung ? $praes : '', $pos);
+                $this->RegisterVariableFloat($ident, $name, $darstellung, $pos);
                 break;
             default:
-                $this->RegisterVariableString($ident, $name, $mitDarstellung ? $praes : '', $pos);
+                $this->RegisterVariableString($ident, $name, $darstellung, $pos);
         }
-        $icon = $praes['ICON'] ?? '';
         $id = $this->GetIDForIdent($ident);
         if ($icon !== '' && IPS_GetObject($id)['ObjectIcon'] !== $icon) {
             IPS_SetIcon($id, $icon);
         }
+    }
+
+    /**
+     * Darstellung so zuschneiden, dass IP-Symcon 9.1 sie annimmt. Seit 9.1
+     * ist ein unbekannter Parameter oder ein falscher Typ ein Fehler, und
+     * die ganze Instanz wird beim Start nicht mehr angelegt:
+     * - ICON kennt nur die Darstellung "Wert". Bei Datum/Zeit und Dauer
+     *   steht das Icon nur am Objekt (IPS_SetIcon).
+     * - MIN und MAX muessen den Typ der Variable haben, bei Ganzzahlen
+     *   also int statt float.
+     */
+    private static function fuerTyp(array $praes, int $typ): array
+    {
+        if ($praes['PRESENTATION'] !== self::P_WERT) {
+            unset($praes['ICON']);
+        }
+        foreach (['MIN', 'MAX'] as $grenze) {
+            if (isset($praes[$grenze])) {
+                $praes[$grenze] = $typ === 1 ? (int) round($praes[$grenze]) : (float) $praes[$grenze];
+            }
+        }
+        return $praes;
     }
 
     /** Obergrenze von "Energie im Speicher" an die Nennkapazitaet anpassen. */
