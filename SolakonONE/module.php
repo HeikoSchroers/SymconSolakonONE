@@ -3,6 +3,7 @@
 declare(strict_types=1);
 
 require_once __DIR__ . '/../libs/VerbindungKette.php';
+require_once __DIR__ . '/../libs/Darstellung.php';
 
 /**
  * Solakon ONE (Balkonspeicher) ueber das ModBus Gateway von IP-Symcon.
@@ -23,18 +24,14 @@ require_once __DIR__ . '/../libs/VerbindungKette.php';
  * 4. 32-Bit-Werte: hohes Wort zuerst. Der "Faktor" der Doku ist ein Teiler.
  * 5. Schreiben nur mit Funktion 16, Funktion 6 lehnt der ONE ab.
  */
-class SolakonONE extends IPSModule
+class SolakonONE extends IPSModuleStrict
 {
     use \SymconSolakonONE\VerbindungKette;
+    use \SymconSolakonONE\Darstellung;
 
     private const VERBINDUNG = ['Port' => 502, 'GatewayMode' => 0, 'LoggerSerial' => false];
     private const GATEWAY = '{A5F663AB-C400-4FE5-B207-4D67CC030564}';
     private const MODBUS_TX = '{E310B701-4AE7-458E-B618-EC13A1A6F6A8}';
-
-    // Darstellungen von IP-Symcon (/usr/share/symcon/presentations/)
-    private const P_WERT = '{3319437D-7CDE-699D-750A-3C6A3841FA75}';
-    private const P_ZEIT = '{497C4845-27FA-6E4F-AE37-5D951D3BDBF9}';
-    private const P_DAUER = '{08A6AF76-394E-D354-48D5-BFC690488E4E}';
 
     /** Nur belegte Bereiche, hoechstens 70 Register (Eigenheiten 1 und 2). */
     private const BLOECKE = [
@@ -50,7 +47,7 @@ class SolakonONE extends IPSModule
         [46607, 13],   // Grenzen und Ladefenster
     ];
 
-    public function Create()
+    public function Create(): void
     {
         parent::Create();
 
@@ -59,26 +56,34 @@ class SolakonONE extends IPSModule
         $this->RegisterAttributeString('YieldState', '');
         $this->RegisterTimer('Update', 0, 'SOLAKON_Update($_IPS[\'TARGET\']);');
         $this->registriereVerbindung();
-
-        $this->RequireParent(self::GATEWAY);
     }
 
-    public function ApplyChanges()
+    public function ApplyChanges(): void
     {
         parent::ApplyChanges();
 
         $this->registerVariables();
-        $this->setActionEnabled('FERN_SOLL', $this->ReadPropertyBoolean('AllowWrite'));
+        $this->MaintainAction('FERN_SOLL', $this->ReadPropertyBoolean('AllowWrite'));
         $this->SetTimerInterval('Update', max(2, $this->ReadPropertyInteger('Interval')) * 1000);
         $this->wendeVerbindungAn();
     }
 
-    public function GetConfigurationForm()
+    public function GetConfigurationForm(): string
     {
         return $this->formularMitVerbindung(__DIR__ . '/form.json');
     }
 
-    public function RequestAction($Ident, $Value)
+    /**
+     * Die Konsole legt beim Anlegen ein eigenes ModBus Gateway an (frueher
+     * RequireParent). Ein Gateway je Geraet, weil das Geraet seine Unit-ID
+     * dort selbst eintraegt (libs/VerbindungKette.php).
+     */
+    public function GetCompatibleParents(): string
+    {
+        return (string) json_encode(['type' => 'require', 'moduleIDs' => [self::GATEWAY]]);
+    }
+
+    public function RequestAction(string $Ident, mixed $Value): void
     {
         switch ($Ident) {
             case 'FERN_SOLL':
@@ -209,8 +214,8 @@ class SolakonONE extends IPSModule
             $this->weckeSocket();
             return null;
         }
-        // Schreibdaten sind rohe Bytes; damit json_encode sie annimmt, werden
-        // sie als Latin-1 nach UTF-8 gewandelt (so erwartet es das Gateway).
+        // Schreibdaten gehen HEX-kodiert ans Gateway (IPSModuleStrict), die
+        // Antwort kommt als rohe Bytes zurueck.
         $fehler = '';
         set_error_handler(static function (int $nr, string $text) use (&$fehler): bool {
             $fehler = $text;
@@ -222,7 +227,7 @@ class SolakonONE extends IPSModule
                 'Function' => $funktion,
                 'Address'  => $adresse,
                 'Quantity' => $anzahl,
-                'Data'     => mb_convert_encoding($daten, 'UTF-8', 'ISO-8859-1'),
+                'Data'     => bin2hex($daten),
             ]));
         } catch (Throwable $e) {
             $fehler = $e->getMessage();
@@ -405,123 +410,98 @@ class SolakonONE extends IPSModule
     private function registerVariables(): void
     {
         $pos = 0;
-        $v = function (string $ident, string $name, int $typ, array $praes = []) use (&$pos): void {
+        $v = function (string $ident, string $name, int $typ, array $darstellung) use (&$pos): void {
             $pos += 10;
-            $this->registerVariable($ident, $name, $typ, $praes, $pos);
+            $this->registriereVariable($ident, $name, $typ, $darstellung, $pos);
         };
+        $bool = VARIABLETYPE_BOOLEAN;
+        $int = VARIABLETYPE_INTEGER;
+        $float = VARIABLETYPE_FLOAT;
+        $text = VARIABLETYPE_STRING;
+
+        // Vorlagen von IP-Symcon. Leistungen mit Vorzeichen bleiben in W
+        // (s. libs/Darstellung.php), die anderen zeigt die Vorlage ab 1000 W
+        // in kW.
+        $leistung = static fn (string $icon, int $max = 0): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_POWER, ['ICON' => $icon, 'MIN' => 0, 'MAX' => $max]);
+        $leistungPm = static fn (string $icon, int $grenze): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_POWER, ['ICON' => $icon, 'INTERVALS_ACTIVE' => false, 'MIN' => -$grenze, 'MAX' => $grenze]);
+        $spannung = static fn (float $max): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_VOLTAGE, ['MIN' => 0, 'MAX' => $max]);
+        $strom = static fn (int $digits, float $min = 0.0, float $max = 0.0): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_CURRENT, ['DIGITS' => $digits, 'MIN' => $min, 'MAX' => $max]);
+        $prozent = static fn (string $icon): array => self::pVorlage(
+            VARIABLE_TEMPLATE_VALUE_PRESENTATION_PERCENT, ['ICON' => $icon]);
 
         // Status
-        $v('VERBINDUNG', 'Verbindung', 0, self::pBool('getrennt', 'verbunden', 'Network'));
-        $v('STAND', 'Letzte Aktualisierung', 1, self::pZeit());
-        $v('ZUSTAND', 'Betriebszustand', 1, self::pAufz([0 => 'unbekannt', 1 => 'Standby', 2 => 'Betrieb', 3 => 'Fehler'], 'Information'));
-        $v('STOERUNG', 'Störung', 0, self::pBool('keine', 'Störung', 'Warning'));
-        $v('ALARME', 'Alarmmeldungen', 3, ['ICON' => 'Alert']);
-        $v('FERN', 'Fernsteuerung', 3, ['ICON' => 'Remote']);
-        $v('FERN_SOLL', 'Fernsteuerung Sollwert', 1, self::pWert(' W', 0, 'Remote', -2400, 2400));
-        $v('FERN_REST', 'Fernsteuerung Restzeit', 1, self::pDauer(2));
+        $v('VERBINDUNG', 'Verbindung', $bool, self::pBool('getrennt', 'verbunden', 'network-wired'));
+        $v('STAND', 'Letzte Aktualisierung', $int, self::pZeit());
+        $v('ZUSTAND', 'Betriebszustand', $int, self::pAufz([0 => 'unbekannt', 1 => 'Standby', 2 => 'Betrieb', 3 => 'Fehler'], 'circle-info'));
+        $v('STOERUNG', 'Störung', $bool, self::pVorlage(VARIABLE_TEMPLATE_VALUE_PRESENTATION_FAULT));
+        $v('ALARME', 'Alarmmeldungen', $text, self::pText('triangle-exclamation', true));
+        $v('FERN', 'Fernsteuerung', $text, self::pText('tower-broadcast'));
+        $v('FERN_SOLL', 'Fernsteuerung Sollwert', $int, $leistungPm('bullseye-arrow', 2400));
+        $v('FERN_REST', 'Fernsteuerung Restzeit', $int, self::pDauer(2));
 
         // Leistung (Batterie > 0 laedt, < 0 entlaedt)
-        $v('P_AC', 'Abgabe ans Haus', 1, self::pWert(' W', 0, 'Lightning', -1200, 1200));
-        $v('P_PV', 'PV-Leistung', 1, self::pWert(' W', 0, 'EnergySolar', 0, 2400));
-        $v('P_BAT', 'Batterieleistung', 1, self::pWert(' W', 0, 'Battery', -2400, 2400));
-        $v('BAT_MODUS', 'Batterie', 1, self::pAufz([0 => 'Ruhe', 1 => 'lädt', 2 => 'entlädt'], 'Battery'));
+        $v('P_AC', 'Abgabe ans Haus', $int, $leistungPm('plug-circle-bolt', 1200));
+        $v('P_PV', 'PV-Leistung', $int, $leistung('solar-panel', 2400));
+        $v('P_BAT', 'Batterieleistung', $int, $leistungPm('battery-bolt', 2400));
+        $v('BAT_MODUS', 'Batterie', $int, self::pAufz([0 => 'Ruhe', 1 => 'lädt', 2 => 'entlädt'], 'battery-half'));
         for ($n = 1; $n <= 4; $n++) {
-            $v("PV{$n}_U", "Eingang $n Spannung", 2, self::pWert(' V', 1, 'Power', 0, 60));
-            $v("PV{$n}_I", "Eingang $n Strom", 2, self::pWert(' A', 2, 'Electricity', 0, 20));
-            $v("PV{$n}_P", "Eingang $n Leistung", 1, self::pWert(' W', 0, 'EnergySolar', 0, 1200));
+            $v("PV{$n}_U", "Eingang $n Spannung", $float, $spannung(60));
+            $v("PV{$n}_I", "Eingang $n Strom", $float, $strom(2, 0, 20));
+            $v("PV{$n}_P", "Eingang $n Leistung", $int, $leistung('solar-panel', 1200));
         }
-        $v('FREQ', 'Netzfrequenz', 2, self::pWert(' Hz', 2, 'Gauge', 45, 55));
-        $v('TEMP', 'Innentemperatur', 2, self::pWert(' °C', 1, 'Temperature', -20, 90));
+        $v('FREQ', 'Netzfrequenz', $float, self::pVorlage(VARIABLE_TEMPLATE_VALUE_PRESENTATION_FREQUENCY, ['ICON' => 'wave-sine', 'MIN' => 45, 'MAX' => 55]));
+        $v('TEMP', 'Innentemperatur', $float, self::pWert(' °C', 1, 'temperature-half', -20, 90));
 
         // Batterie
-        $v('SOC', 'Ladestand', 1, self::pWert(' %', 0, 'Battery', 0, 100));
+        $v('SOC', 'Ladestand', $int, self::pVorlage(VARIABLE_TEMPLATE_VALUE_PRESENTATION_BATTERY));
         // Obergrenze = gemeldete Nennkapazitaet; sie waechst mit jedem Zusatzakku.
         // Solange sie unbekannt ist, ohne Obergrenze.
         $kapId = @IPS_GetObjectIDByIdent('KAPAZ', $this->InstanceID);
         $kap = $kapId ? round((float) GetValue($kapId), 2) : 0.0;
-        $v('E_INHALT', 'Energie im Speicher', 2, self::pWert(' kWh', 2, 'Battery', 0, $kap));
-        $v('KAPAZ', 'Nennkapazität', 2, self::pWert(' kWh', 2, 'Battery'));
-        $v('BAT_U', 'Batteriespannung', 2, self::pWert(' V', 1, 'Power', 0, 60));
-        $v('BAT_I', 'Batteriestrom', 2, self::pWert(' A', 1, 'Electricity', -80, 80));
-        $v('SOH', 'Gesundheit (SoH)', 1, self::pWert(' %', 0, 'Ok', 0, 100));
-        $v('T_MAX', 'Zelltemperatur max.', 2, self::pWert(' °C', 1, 'Temperature', -20, 70));
-        $v('T_MIN', 'Zelltemperatur min.', 2, self::pWert(' °C', 1, 'Temperature', -20, 70));
-        $v('Z_MAX', 'Zellspannung max.', 1, self::pWert(' mV', 0, 'Power', 2500, 3700));
-        $v('Z_MIN', 'Zellspannung min.', 1, self::pWert(' mV', 0, 'Power', 2500, 3700));
-        $v('SOC_MIN', 'Entladegrenze', 1, self::pWert(' %', 0, 'Battery', 0, 100));
-        $v('SOC_MAX', 'Ladegrenze', 1, self::pWert(' %', 0, 'Battery', 0, 100));
-        $v('BMS_FEHLER', 'BMS-Fehlercodes', 3, ['ICON' => 'Alert']);
+        $v('E_INHALT', 'Energie im Speicher', $float, self::pInhalt($kap));
+        $v('KAPAZ', 'Nennkapazität', $float, self::pWert(' kWh', 2, 'battery-full'));
+        $v('BAT_U', 'Batteriespannung', $float, $spannung(60));
+        $v('BAT_I', 'Batteriestrom', $float, $strom(1, -80, 80));
+        $v('SOH', 'Gesundheit (SoH)', $int, $prozent('heart-pulse'));
+        $v('T_MAX', 'Zelltemperatur max.', $float, self::pWert(' °C', 1, 'temperature-arrow-up', -20, 70));
+        $v('T_MIN', 'Zelltemperatur min.', $float, self::pWert(' °C', 1, 'temperature-arrow-down', -20, 70));
+        $v('Z_MAX', 'Zellspannung max.', $int, self::pWert(' mV', 0, 'bolt', 2500, 3700));
+        $v('Z_MIN', 'Zellspannung min.', $int, self::pWert(' mV', 0, 'bolt', 2500, 3700));
+        $v('SOC_MIN', 'Entladegrenze', $int, $prozent('battery-low'));
+        $v('SOC_MAX', 'Ladegrenze', $int, $prozent('battery-full'));
+        $v('BMS_FEHLER', 'BMS-Fehlercodes', $text, self::pText('triangle-exclamation', true));
 
-        // Energie
-        $v('PV_HEUTE', 'PV-Ertrag heute', 2, self::pWert(' kWh', 2, 'EnergySolar', 0, 10));
-        $v('PV_GESAMT', 'PV-Ertrag gesamt', 2, self::pWert(' kWh', 2, 'Gauge'));
-        $v('LAD_HEUTE', 'Geladen heute', 2, self::pWert(' kWh', 2, 'Battery', 0, 10));
-        $v('LAD_GESAMT', 'Geladen gesamt', 2, self::pWert(' kWh', 2, 'Gauge'));
-        $v('ENT_HEUTE', 'Entladen heute', 2, self::pWert(' kWh', 2, 'Battery', 0, 10));
-        $v('ENT_GESAMT', 'Entladen gesamt', 2, self::pWert(' kWh', 2, 'Gauge'));
-        $v('AUS_HEUTE', 'Abgabe ans Haus heute', 2, self::pWert(' kWh', 2, 'EnergyProduction', 0, 10));
-        $v('AUS_GESAMT', 'Abgabe ans Haus gesamt', 2, self::pWert(' kWh', 2, 'Gauge'));
+        // Energie. Eigene Darstellung: Die Vorlage "Energie" rechnet in Wh,
+        // die Zaehler hier stehen in kWh.
+        $v('PV_HEUTE', 'PV-Ertrag heute', $float, self::pWert(' kWh', 2, 'solar-panel', 0, 10));
+        $v('PV_GESAMT', 'PV-Ertrag gesamt', $float, self::pWert(' kWh', 2, 'meter-bolt'));
+        $v('LAD_HEUTE', 'Geladen heute', $float, self::pWert(' kWh', 2, 'battery-bolt', 0, 10));
+        $v('LAD_GESAMT', 'Geladen gesamt', $float, self::pWert(' kWh', 2, 'meter-bolt'));
+        $v('ENT_HEUTE', 'Entladen heute', $float, self::pWert(' kWh', 2, 'battery-half', 0, 10));
+        $v('ENT_GESAMT', 'Entladen gesamt', $float, self::pWert(' kWh', 2, 'meter-bolt'));
+        $v('AUS_HEUTE', 'Abgabe ans Haus heute', $float, self::pWert(' kWh', 2, 'plug-circle-bolt', 0, 10));
+        $v('AUS_GESAMT', 'Abgabe ans Haus gesamt', $float, self::pWert(' kWh', 2, 'meter-bolt'));
         for ($n = 1; $n <= 4; $n++) {
-            $v("PV{$n}_HEUTE", "Eingang $n Ertrag heute", 2, self::pWert(' kWh', 2, 'EnergySolar', 0, 5));
-            $v("PV{$n}_GESAMT", "Eingang $n Ertrag gesamt", 2, self::pWert(' kWh', 2, 'Gauge'));
+            $v("PV{$n}_HEUTE", "Eingang $n Ertrag heute", $float, self::pWert(' kWh', 2, 'solar-panel', 0, 5));
+            $v("PV{$n}_GESAMT", "Eingang $n Ertrag gesamt", $float, self::pWert(' kWh', 2, 'meter-bolt'));
         }
 
         // Geraet
-        $v('MODELL', 'Modell', 3, ['ICON' => 'Information']);
-        $v('SN', 'Seriennummer', 3, ['ICON' => 'Information']);
-        $v('P_NENN', 'Nennleistung', 1, self::pWert(' W', 0, 'Lightning'));
-        $v('P_EXPORT', 'Einspeisegrenze', 1, self::pWert(' W', 0, 'Lightning'));
-        $v('I_LAD_MAX', 'Max. Ladestrom', 2, self::pWert(' A', 1, 'Electricity'));
-        $v('I_ENT_MAX', 'Max. Entladestrom', 2, self::pWert(' A', 1, 'Electricity'));
+        $v('MODELL', 'Modell', $text, self::pText('circle-info'));
+        $v('SN', 'Seriennummer', $text, self::pText('barcode'));
+        $v('P_NENN', 'Nennleistung', $int, $leistung('bolt'));
+        $v('P_EXPORT', 'Einspeisegrenze', $int, $leistung('bolt'));
+        $v('I_LAD_MAX', 'Max. Ladestrom', $float, $strom(1));
+        $v('I_ENT_MAX', 'Max. Entladestrom', $float, $strom(1));
     }
 
-    /**
-     * Variable mit Darstellung anlegen. Ohne Schluessel PRESENTATION wird
-     * nur das Icon gesetzt (Textvariablen).
-     */
-    private function registerVariable(string $ident, string $name, int $typ, array $praes, int $pos): void
+    private static function pInhalt(float $kap): array
     {
-        $icon = $praes['ICON'] ?? '';
-        $darstellung = isset($praes['PRESENTATION']) ? self::fuerTyp($praes, $typ) : '';
-        switch ($typ) {
-            case 0:
-                $this->RegisterVariableBoolean($ident, $name, $darstellung, $pos);
-                break;
-            case 1:
-                $this->RegisterVariableInteger($ident, $name, $darstellung, $pos);
-                break;
-            case 2:
-                $this->RegisterVariableFloat($ident, $name, $darstellung, $pos);
-                break;
-            default:
-                $this->RegisterVariableString($ident, $name, $darstellung, $pos);
-        }
-        $id = $this->GetIDForIdent($ident);
-        if ($icon !== '' && IPS_GetObject($id)['ObjectIcon'] !== $icon) {
-            IPS_SetIcon($id, $icon);
-        }
-    }
-
-    /**
-     * Darstellung so zuschneiden, dass IP-Symcon 9.1 sie annimmt. Seit 9.1
-     * ist ein unbekannter Parameter oder ein falscher Typ ein Fehler, und
-     * die ganze Instanz wird beim Start nicht mehr angelegt:
-     * - ICON kennt nur die Darstellung "Wert". Bei Datum/Zeit und Dauer
-     *   steht das Icon nur am Objekt (IPS_SetIcon).
-     * - MIN und MAX muessen den Typ der Variable haben, bei Ganzzahlen
-     *   also int statt float.
-     */
-    private static function fuerTyp(array $praes, int $typ): array
-    {
-        if ($praes['PRESENTATION'] !== self::P_WERT) {
-            unset($praes['ICON']);
-        }
-        foreach (['MIN', 'MAX'] as $grenze) {
-            if (isset($praes[$grenze])) {
-                $praes[$grenze] = $typ === 1 ? (int) round($praes[$grenze]) : (float) $praes[$grenze];
-            }
-        }
-        return $praes;
+        return self::pWert(' kWh', 2, 'battery-half', 0, $kap);
     }
 
     /** Obergrenze von "Energie im Speicher" an die Nennkapazitaet anpassen. */
@@ -538,77 +518,15 @@ class SolakonONE extends IPSModule
         if (is_array($p) && abs((float) ($p['MAX'] ?? 0) - $kap) < 0.005) {
             return;
         }
-        $this->RegisterVariableFloat('E_INHALT', 'Energie im Speicher', self::pWert(' kWh', 2, 'Battery', 0, $kap),
+        $this->RegisterVariableFloat('E_INHALT', 'Energie im Speicher', self::pInhalt($kap),
             IPS_GetObject($id)['ObjectPosition']);
     }
 
-    private function setActionEnabled(string $ident, bool $an): void
-    {
-        if ($an) {
-            $this->EnableAction($ident);
-        } else {
-            $this->DisableAction($ident);
-        }
-    }
-
-    private function setIf(string $ident, $wert): void
+    private function setIf(string $ident, mixed $wert): void
     {
         if ($wert !== null) {
             $this->SetValue($ident, $wert);
         }
-    }
-
-    private static function pWert(string $suffix, int $digits, string $icon, float $min = 0.0, float $max = 0.0): array
-    {
-        return ['PRESENTATION' => self::P_WERT, 'SUFFIX' => $suffix, 'DIGITS' => $digits,
-                'ICON' => $icon, 'MIN' => $min, 'MAX' => $max];
-    }
-
-    /**
-     * Feste Texte fuer Ganzzahlen. Nicht die Darstellung "Aufzaehlung": Die
-     * verlangt eine Aktion an der Variable, und ohne Aktion zeigt die
-     * Kachel-Visualisierung nur die rohe Zahl. Die Darstellung "Wert" kennt
-     * fuer Ganzzahlen Intervalle mit festem Text.
-     */
-    private static function pAufz(array $optionen, string $icon): array
-    {
-        $iv = [];
-        foreach ($optionen as $wert => $text) {
-            $iv[] = ['IntervalMinValue' => $wert, 'IntervalMaxValue' => $wert, 'ConstantActive' => true, 'ConstantValue' => $text,
-                     'ConversionFactor' => 1, 'PrefixActive' => false, 'PrefixValue' => '', 'IconActive' => false, 'IconValue' => '',
-                     'ColorActive' => false, 'ColorValue' => -1, 'ContentColorActive' => false, 'ContentColorValue' => -1,
-                     'SuffixActive' => false, 'SuffixValue' => '', 'DigitsActive' => false, 'DigitsValue' => 0];
-        }
-        return ['PRESENTATION' => self::P_WERT, 'ICON' => $icon, 'DIGITS' => 0, 'INTERVALS_ACTIVE' => true, 'INTERVALS' => json_encode($iv)];
-    }
-
-    /**
-     * Feste Texte fuer Ja/Nein-Werte, aus demselben Grund wie pAufz. Ohne
-     * Aktion zeigte die Kachel-Visualisierung sonst ein rotes "Aus".
-     */
-    private static function pBool(string $aus, string $an, string $icon): array
-    {
-        $o = [];
-        foreach ([[false, $aus], [true, $an]] as [$wert, $text]) {
-            $o[] = ['Value' => $wert, 'Caption' => $text, 'IconActive' => false, 'IconValue' => '',
-                    'ColorActive' => false, 'ColorValue' => -1, 'ContentColorActive' => false, 'ContentColorValue' => -1];
-        }
-        return ['PRESENTATION' => self::P_WERT, 'ICON' => $icon, 'OPTIONS' => json_encode($o)];
-    }
-
-    private static function pZeit(string $icon = 'Clock'): array
-    {
-        return ['PRESENTATION' => self::P_ZEIT, 'DATE' => 2, 'TIME' => 1, 'MONTH_TEXT' => false, 'ICON' => $icon];
-    }
-
-    /**
-     * Format 1 = Minuten und Sekunden, 2 = Stunden, Minuten und Sekunden. Die
-     * Restzeit der Fernsteuerung reicht bis 65535 s (gut 18 h); mit Format 1
-     * erschienen 2 h als "120:00".
-     */
-    private static function pDauer(int $format = 1, string $icon = 'Hourglass'): array
-    {
-        return ['PRESENTATION' => self::P_DAUER, 'FORMAT' => $format, 'MILLISECONDS' => false, 'ICON' => $icon];
     }
 
     // ===================== Umrechnungen =====================

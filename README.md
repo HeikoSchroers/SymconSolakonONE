@@ -6,7 +6,7 @@ Leistung vor.
 
 ## Voraussetzungen
 
-- IP-Symcon ab 8.0, getestet mit 9.0
+- IP-Symcon ab 9.1 (bis Modulversion 1.1: ab 8.0)
 - Solakon ONE im lokalen Netz, Modbus TCP an Port 502
 - getestet mit Firmware 2.031
 
@@ -14,8 +14,10 @@ Leistung vor.
 
 1. In der **Modulsteuerung** (Kern-Instanzen → Modules) diese URL hinzufügen:
    `https://github.com/HeikoSchroers/SymconSolakonONE`
-2. Eine Instanz **Solakon ONE** anlegen. Symcon legt dazu ein
-   **ModBus Gateway** und einen **Client Socket** an.
+2. Eine Instanz **Solakon ONE** anlegen. Die Konsole legt dazu ein
+   **ModBus Gateway** und einen **Client Socket** an. Wer die Instanz per
+   Skript anlegt (`IPS_CreateInstance`), verbindet sie selbst mit einem
+   neuen ModBus Gateway.
 3. In der Instanz eintragen:
    - Adresse des Speichers
    - Port **502** und Unit-ID **1** (Vorgabe)
@@ -32,6 +34,15 @@ wird, überschreibt die Instanz beim nächsten Speichern.
 
 **Verbindung testen** (unten im Formular) prüft Gateway und Socket und liest
 einmal alle Werte. Darüber steht, wann zuletzt erfolgreich gelesen wurde.
+
+### Umstieg auf Version 1.2
+
+Version 1.2 baut auf `IPSModuleStrict` und den Vorlagen von IP-Symcon 9.1
+auf. Instanz, Variablen, Idents, Einheiten und Archiv bleiben, nur die
+Anzeige ändert sich (siehe „Darstellung“). Eines ist neu: IP-Symcon lässt
+fremde Skripte die Variablen der Instanz nicht mehr beschreiben
+(`SetValue` von außen scheitert). Lesen geht wie bisher, schalten über
+`RequestAction` und die Funktionen unten.
 
 ### Umstieg von Version 1.0
 
@@ -53,6 +64,14 @@ bestehenden Steuerung kann die Instanz also mitlaufen.
 | Batterie | Ladestand, Energie im Speicher, Nennkapazität, Spannung, Strom, SoH, Zelltemperaturen, Zellspannungen, Lade- und Entladegrenze, BMS-Fehlercodes |
 | Energie | PV, Laden, Entladen und Abgabe ans Haus, je für heute und gesamt; Ertrag je Eingang für heute und gesamt |
 | Gerät | Modell, Seriennummer, Nennleistung, Einspeisegrenze, maximaler Lade- und Entladestrom |
+
+**Darstellung:** Leistung, Spannung, Strom, Frequenz, Ladestand, Prozentwerte
+und die Störung nutzen die Vorlagen von IP-Symcon. Leistungen ohne Vorzeichen
+erscheinen dadurch ab 1000 W in kW, der Ladestand bekommt ein Icon passend
+zum Füllstand, eine Störung wird rot. Zähler (kWh), Zellspannungen (mV) und
+Temperaturen des Geräts haben eine eigene Darstellung, weil keine Vorlage
+passt. Die Icons stehen in der Darstellung, nicht am Objekt; wer ein anderes
+möchte, setzt es in der Konsole am Objekt.
 
 **Ertrag je Eingang:** Der ONE zählt den PV-Ertrag nur insgesamt. Das Modul
 summiert deshalb die Leistung je Eingang über den Tag auf und teilt den

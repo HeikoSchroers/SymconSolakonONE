@@ -30,9 +30,12 @@ namespace SymconSolakonONE;
  * und implementiert hinweisOhneAntwort() und Update(): bool. sendModbus() ruft
  * weckeSocket() auf, wenn kein aktives Gateway da ist.
  *
- * Die Datei ist in SymconDeye, SymconSolakonONE und SymconMennekesAmtron
- * gleich, bis auf den Namensraum: Gleichnamige Traits zweier Bibliotheken
- * vertragen sich nicht in einem PHP-Lauf.
+ * Fuer Klassen auf Basis von IPSModuleStrict (typisierte Signaturen). Das
+ * Gateway legt die Konsole anhand von GetCompatibleParents() der Klasse an.
+ *
+ * Die Datei ist in SymconDeye, SymconSolakonONE, SymconMennekesAmtron und
+ * SymconSMA gleich, bis auf den Namensraum: Gleichnamige Traits zweier
+ * Bibliotheken vertragen sich nicht in einem PHP-Lauf.
  */
 trait VerbindungKette
 {
@@ -59,14 +62,14 @@ trait VerbindungKette
         if (IPS_GetKernelRunlevel() !== KR_READY) {
             // Andere Instanzen erst anwenden, wenn der Kernel steht.
             $this->RegisterMessage(0, IPS_KERNELSTARTED);
-            $this->SetStatus(102);
+            $this->SetStatus(IS_ACTIVE);
             return;
         }
         $this->gleicheKetteAb();
         $this->SetStatus($this->verbindungsStatus());
     }
 
-    public function MessageSink($TimeStamp, $SenderID, $Message, $Data)
+    public function MessageSink(int $TimeStamp, int $SenderID, int $Message, array $Data): void
     {
         if ($Message === IPS_KERNELSTARTED) {
             $this->UnregisterMessage(0, IPS_KERNELSTARTED);
@@ -77,13 +80,14 @@ trait VerbindungKette
         $this->SetStatus($this->verbindungsStatus());
     }
 
-    public function GetConfigurationForParent()
+    public function GetConfigurationForParent(): string
     {
         if (!$this->ReadAttributeBoolean('VerbindungUebernommen')) {
             return '{}';
         }
         [$gw] = $this->kette();
-        return $gw > 0 ? json_encode($this->gatewayWerte($gw)) : '{}';
+        $werte = $gw > 0 ? $this->gatewayWerte($gw) : [];
+        return $werte === [] ? '{}' : (string) json_encode($werte);
     }
 
     /**
@@ -100,7 +104,7 @@ trait VerbindungKette
             $fehler = 'Keine Adresse eingetragen (oder Änderungen noch nicht übernommen).';
         } elseif ($so > 0 && !IPS_GetProperty($so, 'Open')) {
             $fehler = 'Die Verbindung ist ausgeschaltet (Haken „Verbindung aktiv").';
-        } elseif ($so > 0 && IPS_GetInstance($so)['InstanceStatus'] !== 102) {
+        } elseif ($so > 0 && IPS_GetInstance($so)['InstanceStatus'] !== IS_ACTIVE) {
             $fehler = sprintf(
                 'Der Client Socket erreicht %s:%d nicht (Status %d). %s',
                 IPS_GetProperty($so, 'Host'),
@@ -333,7 +337,7 @@ trait VerbindungKette
         if ($so === 0 || !$this->ReadPropertyBoolean('Open') || trim($this->ReadPropertyString('Host')) === '') {
             return;
         }
-        if (IPS_GetInstance($so)['InstanceStatus'] < 200) {
+        if (IPS_GetInstance($so)['InstanceStatus'] < IS_EBASE) {
             return;
         }
         if (time() - (int) $this->GetBuffer('SocketVersuch') < 60) {
@@ -353,25 +357,26 @@ trait VerbindungKette
             restore_error_handler();
         }
         $this->SendDebug('Verbindung', sprintf('#%d neu verbunden: %s', $so,
-            IPS_GetInstance($so)['InstanceStatus'] === 102 ? 'ok' : ($fehler ?: 'Status ' . IPS_GetInstance($so)['InstanceStatus'])), 0);
+            IPS_GetInstance($so)['InstanceStatus'] === IS_ACTIVE ? 'ok' : ($fehler ?: 'Status ' . IPS_GetInstance($so)['InstanceStatus'])), 0);
     }
 
+    /** Die Fehlercodes stehen mit ihrem Text unter "status" in der form.json. */
     private function verbindungsStatus(): int
     {
         if (!$this->ReadAttributeBoolean('VerbindungUebernommen')) {
-            return 102;   // Uebernahme laeuft noch
+            return IS_ACTIVE;   // Uebernahme laeuft noch
         }
         [$gw, $so] = $this->kette();
         if ($so > 0 && trim($this->ReadPropertyString('Host')) === '') {
-            return 201;
+            return IS_EBASE + 1;   // 201: keine Adresse
         }
         if ($gw > 0 && isset($this->gatewayWerte($gw)['LoggerSerial'])
             && !preg_match('/^[0-9]{1,10}$/', trim($this->ReadPropertyString('LoggerSerial')))) {
-            return 202;
+            return IS_EBASE + 2;   // 202: Seriennummer des Sticks fehlt
         }
         if ($so > 0 && !$this->ReadPropertyBoolean('Open')) {
-            return 104;
+            return IS_INACTIVE;
         }
-        return 102;
+        return IS_ACTIVE;
     }
 }
